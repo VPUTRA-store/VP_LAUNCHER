@@ -1,2 +1,2 @@
 #db=https://vp-launcher-default-rtdb.asia-southeast1.firebasedatabase.app
-# belum ada key
+e7e6f77d4e4f83d73fd8b9e1c590d5771277347a4330169d165cc59390a2a95a|50
