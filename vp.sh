@@ -501,35 +501,75 @@ cocok_posisi() {   # $1 = target "l t r b", $2 = terbaca "l t r b"
   [ -n "$h" ] && dekat "$a" "$e" && dekat "$b" "$f" && dekat "$c" "$g" && dekat "$d" "$h"
 }
 
+# semua task dari 'am stack list' (Android 7-9). Satu baris per task: "id|paket|batas|stack|mode"
+# batas = "kiri atas kanan bawah", kosong kalau task tidak punya batas khusus (layar penuh)
+daftar_task() {
+  rt "am stack list" 2>/dev/null | tr -d '\r' | awk '
+    /^Stack id=[0-9]+/ {
+      sid = ""; mode = ""
+      if (match($0, /id=[0-9]+/)) sid = substr($0, RSTART + 3, RLENGTH - 3)
+      next
+    }
+    /mWindowingMode=/ && mode == "" {
+      if (match($0, /mWindowingMode=[a-z-]+/)) mode = substr($0, RSTART + 15, RLENGTH - 15)
+    }
+    /taskId=[0-9]+:/ {
+      id = ""; pk = ""; b = ""
+      if (match($0, /taskId=[0-9]+/)) id = substr($0, RSTART + 7, RLENGTH - 7)
+      if (match($0, /: [A-Za-z0-9_.]+\//)) pk = substr($0, RSTART + 2, RLENGTH - 3)
+      if (match($0, /bounds=\[-?[0-9]+,-?[0-9]+\]\[-?[0-9]+,-?[0-9]+\]/)) {
+        b = substr($0, RSTART + 7, RLENGTH - 7)
+        gsub(/\]\[/, ",", b); gsub(/[][]/, "", b); gsub(/,/, " ", b)
+      }
+      print id "|" pk "|" b "|" sid "|" mode
+    }'
+}
+
+# batas|stack|mode milik satu task
+info_task() {
+  daftar_task | awk -F'|' -v t="$1" '$1 == t { print $3 "|" $4 "|" $5; exit }'
+}
+
+# atur ukuran jendela satu Roblox. Mencoba tiga cara, dicek lewat 'am stack list'.
+# Kalau gagal, alasannya ditampilkan (target, hasil terbaca, mode jendela, pesan sistem).
 terapkan_posisi() {
-  local p="$1" pos tid l t r b
+  local p="$1" pos tid l t r b info akhir mode out cara
   pos="${POS_JENDELA[$p]:-}"
   if [ -z "$pos" ]; then return 1; fi
   read -r l t r b <<<"$pos"
 
-  tid=$(ambil_task "$p")
+  tid=$(daftar_task | awk -F'|' -v p="$p" '$2 == p { print $1; exit }')
+  if [ -z "$tid" ]; then tid=$(ambil_task "$p"); fi
   if [ -z "$tid" ]; then
     echo " $p: jendela tidak ditemukan"
     return 1
   fi
 
-  rt "am task resize $tid $l $t $r $b" >/dev/null 2>&1
-  sleep 1
-  ambil_bounds
-  if cocok_posisi "$pos" "${BOUNDS_CACHE[$p]:-}"; then
-    echo " $p: posisi OK"
-    return 0
-  fi
+  for cara in 1 2 3; do
+    case "$cara" in
+      1) out=$(rt "am task resize $tid $l $t $r $b" 2>&1) ;;
+      2) out=$(rt "am task resize $tid $l,$t,$r,$b" 2>&1) ;;
+      3)
+        rt "am task resizeable $tid 3" >/dev/null 2>&1
+        out=$(rt "am task resize $tid $l $t $r $b" 2>&1)
+        ;;
+    esac
+    sleep 1
+    info=$(info_task "$tid")
+    akhir="${info%%|*}"
+    if cocok_posisi "$pos" "$akhir"; then
+      echo " $p: posisi OK"
+      return 0
+    fi
+  done
 
-  rt "am task resize $tid $l,$t,$r,$b" >/dev/null 2>&1
-  sleep 1
-  ambil_bounds
-  if cocok_posisi "$pos" "${BOUNDS_CACHE[$p]:-}"; then
-    echo " $p: posisi OK"
-    return 0
-  fi
-
-  echo " $p: belum cocok (lihat menu CEK PERANGKAT)"
+  mode="${info##*|}"
+  echo " $p: belum cocok (task #$tid)"
+  echo "   target : $pos"
+  echo "   terbaca: ${akhir:-tanpa batas khusus (layar penuh)}"
+  echo "   mode   : ${mode:-?}"
+  out=$(printf '%s' "$out" | tr -d '\r' | head -n1 | cut -c1-60)
+  if [ -n "$out" ]; then echo "   pesan  : $out"; fi
   return 1
 }
 
@@ -578,7 +618,6 @@ susun_jendela() {
 
   echo "Layar ${W}x${H}, menata $n jendela:"
   for q in "${PAKET[@]}"; do terapkan_posisi "$q"; done
-  ambil_bounds
 }
 
 # jendela yang baru diluncurkan ulang (FC / timer) ditata lagi beberapa detik kemudian
@@ -1145,6 +1184,25 @@ menu_timer() {
   done
 }
 
+# laporan singkat jendela (untuk dicek kalau grid tidak mau menyusun)
+diagnosa_jendela() {
+  local baris
+  header
+  echo "DIAGNOSA JENDELA"
+  echo "Android: $(rt "getprop ro.build.version.release" 2>/dev/null | tr -d '\r')"
+  echo "Layar  : $(ukuran_layar | tr ' ' 'x')"
+  echo
+  echo "id | paket | batas | stack | mode"
+  baris=$(daftar_task | grep -E 'roblox|termux' | cut -c1-70)
+  if [ -n "$baris" ]; then
+    echo "$baris"
+  else
+    echo "(tidak terbaca). Keluaran mentah:"
+    rt "am stack list" 2>&1 | tr -d '\r' | head -n 6 | cut -c1-70
+  fi
+  tunggu_enter
+}
+
 menu_grid() {
   local pil W H jalan q
   while true; do
@@ -1160,6 +1218,7 @@ menu_grid() {
     echo "1. Auto grid nyala / mati"
     echo "2. Keluar Termux otomatis nyala / mati"
     echo "3. Susun sekarang (Roblox yang sedang jalan)"
+    echo "4. Diagnosa jendela"
     echo "0. Kembali"
     echo
     read -r -p "Pilih: " pil
@@ -1181,6 +1240,7 @@ menu_grid() {
         fi
         tunggu_enter
         ;;
+      4) diagnosa_jendela ;;
       0) return ;;
     esac
   done
@@ -1247,13 +1307,12 @@ menu_info() {
   if [ ${#PAKET[@]} -eq 0 ]; then
     tulis "Tidak ada Roblox (com.roblox) yang terdeteksi."
   else
-    ambil_bounds
     for p in "${PAKET[@]}"; do
       echo "$p"
       if sedang_jalan "$p"; then echo "  status: berjalan"; else echo "  status: tidak berjalan"; fi
       deteksi_map "$p"
       echo "  map terakhir: ${LAST_MAP[$p]:-tidak terbaca}"
-      echo "  posisi: ${BOUNDS_CACHE[$p]:-tidak terbaca}"
+      echo "  posisi: $(daftar_task | awk -F'|' -v p="$p" '$2 == p { print ($3 == "" ? "layar penuh" : $3) " (mode " $5 ")"; exit }')"
     done
     echo
     tulis "Map terakhir dibaca saat akun sedang berada di dalam map."
