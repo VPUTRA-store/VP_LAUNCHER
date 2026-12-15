@@ -33,6 +33,13 @@ declare -A KELUAR_CNT    # berapa kali berturut-turut terlihat tidak di map
 ST_PID=""; ST_CPU=""; ST_UDP=0; ST_DALAM=""
 STOP=0                   # diisi 1 saat CTRL+C ditekan
 
+# --- tampilan: auto grid & Termux ---
+GRID_AKTIF=0             # 1 = jendela Roblox ditata otomatis memenuhi layar (auto grid)
+TERMUX_KELUAR=1          # 1 = setelah launch, Termux otomatis ke latar belakang (proses tetap jalan)
+declare -A POS_JENDELA   # posisi tujuan tiap Roblox: "kiri atas kanan bawah"
+declare -A BOUNDS_CACHE  # posisi jendela terbaca: "kiri atas kanan bawah"
+declare -A POS_TUNGGU    # kapan jendela yang baru diluncurkan ulang boleh ditata (epoch)
+
 # --- masa aktif key ---
 AKTIF_FILE="$HOME/.vp_aktivasi"     # catatan waktu pemakaian pertama (di Termux)
 SD_FILE="/sdcard/.vp_aktivasi"      # salinan di penyimpanan, selamat kalau Termux dihapus
@@ -126,10 +133,10 @@ tulis_aktivasi() {
 
 # ambil daftar key dari GitHub + waktu server (dari header Date, sulit dipalsukan)
 ambil_daftar() {
-  local tmp="${TMPDIR:-/tmp}" h k d
+  local tmp="${TMPDIR:-/tmp}" h k d tmax="${1:-20}"
   h="$tmp/vp_h.$$"
   k="$tmp/vp_k.$$"
-  if ! curl -fsSL --max-time 20 -D "$h" -o "$k" "$KEY_URL?t=$(date +%s)" 2>/dev/null; then
+  if ! curl -fsSL --max-time "$tmax" -D "$h" -o "$k" "$KEY_URL?t=$(date +%s)" 2>/dev/null; then
     rm -f "$h" "$k"
     return 1
   fi
@@ -241,6 +248,7 @@ keluar_habis() {
   echo
   tulis "$1"
   tulis "Launcher ditutup. Roblox yang sedang berjalan tidak ikut ditutup."
+  if command -v termux-wake-unlock >/dev/null 2>&1; then termux-wake-unlock; fi
   exit 0
 }
 
@@ -248,7 +256,7 @@ keluar_habis() {
 validasi_ulang() {
   local baris
   LAST_VALIDASI=$(date +%s)
-  if ! ambil_daftar; then return 0; fi    # tidak ada internet: jangan ditendang
+  if ! ambil_daftar 6; then return 0; fi    # tidak ada internet: jangan ditendang (batas 6 detik supaya pemantau tidak macet)
   baris=$(printf '%s\n' "$DAFTAR" | grep -i "^$KEY_HASH|" | head -n1)
   if [ -z "$baris" ]; then keluar_habis "Key kamu sudah tidak berlaku (dihapus admin)."; fi
   if key_diblokir "$baris"; then keluar_habis "Key kamu diblokir oleh admin."; fi
@@ -422,7 +430,8 @@ buka() {
 # keluar lalu masuk lagi dalam SATU perintah supaya jedanya sependek mungkin
 restart_cepat() {
   local p="$1" cmd t0 t1
-  cmd=$(perintah_buka "$p" awal)   # disiapkan dulu, di luar hitungan jeda
+  deteksi_map "$p"                  # catat map terakhir selagi Roblox masih hidup
+  cmd=$(perintah_buka "$p" rejoin)  # disiapkan dulu, di luar hitungan jeda (masuk lagi ke map kalau diketahui)
   t0=$(date +%s%N)
   rt "am force-stop $p; $cmd" >/dev/null 2>&1
   t1=$(date +%s%N)
@@ -433,6 +442,167 @@ restart_cepat() {
 jeda() {
   echo "   jeda ${DELAY_DETIK} detik..."
   sleep "$DELAY_DETIK"
+}
+
+
+# ---------- Auto grid: tata jendela Roblox ----------
+ukuran_layar() {
+  local u
+  u=$(rt "dumpsys window displays" 2>/dev/null | tr -d '\r' | grep -oE 'cur=[0-9]+x[0-9]+' | head -n1 | cut -d= -f2)
+  if ! [[ "$u" =~ ^[0-9]+x[0-9]+$ ]]; then
+    u=$(rt "wm size" 2>/dev/null | tr -d '\r' | grep -oE '[0-9]+x[0-9]+' | tail -n1)
+  fi
+  echo "${u/x/ }"
+}
+
+ambil_bounds() {
+  local p l t r b
+  while read -r p l t r b; do
+    if [ -n "$p" ] && [ -n "$b" ]; then BOUNDS_CACHE[$p]="$l $t $r $b"; fi
+  done < <(rt "dumpsys window windows" 2>/dev/null | tr -d '\r' | awk '
+    /Window #[0-9]+ Window\{/ {
+      cur = ""
+      if (match($0, /u[0-9]+ com\.roblox[A-Za-z0-9_.]*\//)) {
+        cur = substr($0, RSTART, RLENGTH - 1)
+        sub(/^u[0-9]+ /, "", cur)
+        if (cur in seen) cur = ""
+      }
+    }
+    cur != "" && match($0, /(mFrame|frame)=\[-?[0-9]+,-?[0-9]+\]\[-?[0-9]+,-?[0-9]+\]/) {
+      s = substr($0, RSTART, RLENGTH)
+      sub(/^[A-Za-z]+=/, "", s)
+      gsub(/\]\[/, ",", s)
+      gsub(/[][]/, "", s)
+      if (split(s, a, ",") == 4) {
+        print cur, a[1], a[2], a[3], a[4]
+        seen[cur] = 1
+        cur = ""
+      }
+    }')
+  fix_tty
+}
+
+ambil_task() {
+  local esc="${1//./\\.}"
+  rt "dumpsys activity activities" 2>/dev/null | tr -d '\r' \
+    | grep -E "Task(Record)?\{[0-9a-f]+ #[0-9]+ .*${esc}([^A-Za-z0-9_.]|$)" | head -n1 \
+    | sed -E 's/.*Task(Record)?\{[0-9a-f]+ #([0-9]+) .*/\2/'
+}
+
+dekat() {   # selisih dua angka masih wajar? (toleransi 120 px)
+  local d=$(($1 - $2))
+  [ "${d#-}" -le 120 ]
+}
+
+cocok_posisi() {   # $1 = target "l t r b", $2 = terbaca "l t r b"
+  local a b c d e f g h
+  read -r a b c d <<<"$1"
+  read -r e f g h <<<"$2"
+  [ -n "$h" ] && dekat "$a" "$e" && dekat "$b" "$f" && dekat "$c" "$g" && dekat "$d" "$h"
+}
+
+terapkan_posisi() {
+  local p="$1" pos tid l t r b
+  pos="${POS_JENDELA[$p]:-}"
+  if [ -z "$pos" ]; then return 1; fi
+  read -r l t r b <<<"$pos"
+
+  tid=$(ambil_task "$p")
+  if [ -z "$tid" ]; then
+    echo " $p: jendela tidak ditemukan"
+    return 1
+  fi
+
+  rt "am task resize $tid $l $t $r $b" >/dev/null 2>&1
+  sleep 1
+  ambil_bounds
+  if cocok_posisi "$pos" "${BOUNDS_CACHE[$p]:-}"; then
+    echo " $p: posisi OK"
+    return 0
+  fi
+
+  rt "am task resize $tid $l,$t,$r,$b" >/dev/null 2>&1
+  sleep 1
+  ambil_bounds
+  if cocok_posisi "$pos" "${BOUNDS_CACHE[$p]:-}"; then
+    echo " $p: posisi OK"
+    return 0
+  fi
+
+  echo " $p: belum cocok (lihat menu CEK PERANGKAT)"
+  return 1
+}
+
+# bagi layar PENUH menjadi n jendela TANPA celah -> satu baris "kiri atas kanan bawah" per jendela
+#   n 1-3 : satu kolom (layar tegak) atau satu baris (layar mendatar)
+#   n >= 4: grid. Baris yang kurang isi dilebarkan, jadi tidak ada ruang kosong.
+#   Batas dihitung dengan perkalian lalu dibagi (bukan dijumlah), jadi sisa piksel ikut terisi.
+hitung_grid() {
+  local n="$1" W="$2" H="$3" cols rows base extra r c k t b
+  if [ "$n" -le 3 ]; then
+    if [ "$H" -ge "$W" ]; then cols=1; rows=$n; else cols=$n; rows=1; fi
+  else
+    cols=2
+    while [ $((cols * cols)) -lt "$n" ]; do cols=$((cols + 1)); done
+    rows=$(((n + cols - 1) / cols))
+  fi
+  base=$((n / rows))
+  extra=$((n % rows))
+  for ((r = 0; r < rows; r++)); do
+    k=$base
+    if [ "$r" -lt "$extra" ]; then k=$((base + 1)); fi
+    t=$((r * H / rows))
+    b=$(((r + 1) * H / rows))
+    for ((c = 0; c < k; c++)); do
+      echo "$((c * W / k)) $t $(((c + 1) * W / k)) $b"
+    done
+  done
+}
+
+# tata Roblox yang ada di PAKET (yaitu yang dipilih buyer), sesuai jumlah dan lebar layar
+susun_jendela() {
+  local n="${#PAKET[@]}" ukuran W H i=0 pos q
+  if [ "$n" -eq 0 ]; then return 1; fi
+
+  ukuran=$(ukuran_layar)
+  read -r W H <<<"$ukuran"
+  if ! [[ "$W" =~ ^[0-9]+$ ]] || ! [[ "$H" =~ ^[0-9]+$ ]]; then
+    echo "Ukuran layar tidak terbaca."
+    return 1
+  fi
+
+  while IFS= read -r pos; do
+    POS_JENDELA[${PAKET[$i]}]="$pos"
+    i=$((i + 1))
+  done < <(hitung_grid "$n" "$W" "$H")
+
+  echo "Layar ${W}x${H}, menata $n jendela:"
+  for q in "${PAKET[@]}"; do terapkan_posisi "$q"; done
+  ambil_bounds
+}
+
+# jendela yang baru diluncurkan ulang (FC / timer) ditata lagi beberapa detik kemudian
+jadwalkan_posisi() {
+  if [ "$GRID_AKTIF" = "1" ]; then POS_TUNGGU[$1]=$(($(date +%s) + 6)); fi
+}
+
+# Termux ke latar belakang supaya tidak terpencet. Proses launcher tetap berjalan.
+# Setelah HOME, Roblox yang dipilih dimunculkan lagi supaya tidak ikut tersembunyi.
+keluar_termux() {
+  local q comp
+  if [ "$TERMUX_KELUAR" != "1" ]; then return 0; fi
+  echo "Termux dikirim ke latar belakang..."
+  rt "input keyevent KEYCODE_HOME" >/dev/null 2>&1
+  sleep 1
+  for q in "${PAKET[@]}"; do
+    comp=$(komponen_launcher "$q")
+    if [ -n "$comp" ]; then
+      rt "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n $comp" >/dev/null 2>&1
+    else
+      rt "monkey -p $q -c android.intent.category.LAUNCHER 1" >/dev/null 2>&1
+    fi
+    sleep 1
+  done
 }
 
 # ---------- Status: sedang di dalam map atau tidak ----------
@@ -512,7 +682,7 @@ rejoin_map() {
   buka "$p" rejoin
   PERNAH_MAP[$p]=1
   KELUAR_CNT[$p]=-9     # beri waktu ~90 detik untuk memuat map; kalau gagal dicoba lagi
-  jeda
+  if [ ${#PAKET[@]} -gt 1 ]; then jeda; fi
 }
 
 # buyer memilih Roblox mana saja yang akan di-launch (wajib dipilih dulu)
@@ -605,6 +775,15 @@ launch_semua() {
   done
   echo
   echo "Semua Roblox yang dipilih sudah dibuka."
+  if [ "$GRID_AKTIF" = "1" ]; then
+    echo
+    echo "Menata jendela (tunggu sebentar)..."
+    sleep 6
+    susun_jendela
+  elif [ "$TERMUX_KELUAR" = "1" ]; then
+    sleep 3   # beri waktu jendela Roblox muncul dulu
+  fi
+  keluar_termux
   return 0
 }
 
@@ -631,7 +810,7 @@ timer_habis() {
 # rejoin=1 : kalau Roblox mati, luncurkan lagi ke map terakhir
 # rejoin=0 : hanya mengurus timer
 pantau() {
-  local rejoin="$1" now last=0 lastmap=0 p sisa n
+  local rejoin="$1" now last=0 lastmap=0 p sisa n ada_restart
   STOP=0
   echo
   tulis "Memantau... (CTRL+C untuk berhenti)"
@@ -648,8 +827,12 @@ pantau() {
     fix_tty
 
     # --- timer: dicek tiap detik (tanpa perintah root) ---
+    # kalau beberapa timer habis bersamaan, akunnya diproses satu per satu dengan jeda
+    ada_restart=0
     for p in "${PAKET[@]}"; do
       if punya_timer "$p" && timer_habis "$p" "$now"; then
+        if [ "$ada_restart" = "1" ]; then jeda; fi
+        ada_restart=1
         restart_cepat "$p"
         tulis "[$(date +%T)] Timer: $p keluar-masuk (${JEDA_MS} ms)"
         TIMER_JADWAL[$p]=0
@@ -657,8 +840,19 @@ pantau() {
         pesan_timer "$p" "$JEDA_MS"
         PERNAH_MAP[$p]=0
         KELUAR_CNT[$p]=0
+        jadwalkan_posisi "$p"
       fi
     done
+
+    # --- auto grid: tata ulang jendela yang baru diluncurkan ulang ---
+    if [ "$GRID_AKTIF" = "1" ]; then
+      for p in "${PAKET[@]}"; do
+        if [ "${POS_TUNGGU[$p]:-0}" -gt 0 ] && [ "$now" -ge "${POS_TUNGGU[$p]}" ]; then
+          POS_TUNGGU[$p]=0
+          terapkan_posisi "$p" >/dev/null
+        fi
+      done
+    fi
 
     # --- rejoin & catat map terakhir: dicek tiap 10 detik ---
     if [ $((now - last)) -ge 10 ]; then
@@ -690,7 +884,8 @@ pantau() {
               buka "$p" rejoin
               PERNAH_MAP[$p]=1
               KELUAR_CNT[$p]=-9
-              jeda
+              jadwalkan_posisi "$p"
+              if [ ${#PAKET[@]} -gt 1 ]; then jeda; fi
             fi
           fi
         done
@@ -701,7 +896,8 @@ pantau() {
       if [ "$rejoin" = "0" ]; then
         sisa=0
         for p in "${PAKET[@]}"; do
-          if punya_timer "$p"; then sisa=1; fi
+          # jangan berhenti dulu kalau masih ada jendela yang menunggu ditata
+          if punya_timer "$p" || [ "${POS_TUNGGU[$p]:-0}" -gt 0 ]; then sisa=1; fi
         done
         if [ $sisa -eq 0 ]; then
           echo "Semua timer selesai."
@@ -730,7 +926,13 @@ baca_map() {
   MAP_HASIL=""
   if [ -z "$INPUT" ]; then return 0; fi
 
-  local place kode
+  local place kode scode
+  # link "share" (roblox.com/share?code=...&type=Server): angkanya bukan Place ID
+  scode=$(echo "$INPUT" | grep -oE '[?&]code=[0-9A-Za-z]+' | head -n1 | cut -d= -f2)
+  if [ -n "$scode" ] && echo "$INPUT" | grep -qi 'type=Server'; then
+    MAP_HASIL="roblox://navigation/share_links?code=$scode&type=Server"
+    return 0
+  fi
   place=$(echo "$INPUT" | grep -oE '[0-9]{4,}' | head -n1)
   kode=$(echo "$INPUT" | grep -oE 'privateServerLinkCode=[0-9A-Za-z_-]+' | cut -d= -f2)
   if [ -z "$place" ]; then
@@ -943,6 +1145,47 @@ menu_timer() {
   done
 }
 
+menu_grid() {
+  local pil W H jalan q
+  while true; do
+    header
+    echo "AUTO GRID"
+    tulis "Jendela Roblox yang di-launch ditata memenuhi layar tanpa celah, menyesuaikan jumlah dan lebar layar."
+    echo
+    read -r W H <<<"$(ukuran_layar)"
+    echo "Layar         : ${W:-?}x${H:-?}"
+    if [ "$GRID_AKTIF" = "1" ]; then echo "Auto grid     : NYALA"; else echo "Auto grid     : MATI"; fi
+    if [ "$TERMUX_KELUAR" = "1" ]; then echo "Keluar Termux : NYALA"; else echo "Keluar Termux : MATI"; fi
+    echo
+    echo "1. Auto grid nyala / mati"
+    echo "2. Keluar Termux otomatis nyala / mati"
+    echo "3. Susun sekarang (Roblox yang sedang jalan)"
+    echo "0. Kembali"
+    echo
+    read -r -p "Pilih: " pil
+    case "$pil" in
+      1) if [ "$GRID_AKTIF" = "1" ]; then GRID_AKTIF=0; else GRID_AKTIF=1; fi ;;
+      2) if [ "$TERMUX_KELUAR" = "1" ]; then TERMUX_KELUAR=0; else TERMUX_KELUAR=1; fi ;;
+      3)
+        header
+        cari_roblox
+        jalan=()
+        for q in "${PAKET[@]}"; do
+          if sedang_jalan "$q"; then jalan+=("$q"); fi
+        done
+        PAKET=("${jalan[@]}")
+        if [ ${#PAKET[@]} -eq 0 ]; then
+          tulis "Tidak ada Roblox yang sedang berjalan."
+        else
+          susun_jendela
+        fi
+        tunggu_enter
+        ;;
+      0) return ;;
+    esac
+  done
+}
+
 menu_delay() {
   header
   tulis "ATUR DELAY antar Roblox saat dibuka"
@@ -1004,11 +1247,13 @@ menu_info() {
   if [ ${#PAKET[@]} -eq 0 ]; then
     tulis "Tidak ada Roblox (com.roblox) yang terdeteksi."
   else
+    ambil_bounds
     for p in "${PAKET[@]}"; do
       echo "$p"
       if sedang_jalan "$p"; then echo "  status: berjalan"; else echo "  status: tidak berjalan"; fi
       deteksi_map "$p"
       echo "  map terakhir: ${LAST_MAP[$p]:-tidak terbaca}"
+      echo "  posisi: ${BOUNDS_CACHE[$p]:-tidak terbaca}"
     done
     echo
     tulis "Map terakhir dibaca saat akun sedang berada di dalam map."
@@ -1053,20 +1298,26 @@ tes_status() {
 cek_key
 atur_webhook
 
+# Termux tetap berjalan walau dikirim ke latar belakang
+if command -v termux-wake-lock >/dev/null 2>&1; then termux-wake-lock; fi
+lepas_wake() { if command -v termux-wake-unlock >/dev/null 2>&1; then termux-wake-unlock; fi; }
+
 while true; do
   cek_masa_aktif
   header
   if [ -n "$WEBHOOK" ]; then echo "Webhook : aktif"; else echo "Webhook : tidak dipakai"; fi
   echo "Delay   : ${DELAY_DETIK} detik"
+  if [ "$GRID_AKTIF" = "1" ]; then echo "Grid    : nyala"; else echo "Grid    : mati"; fi
   echo
   echo "1. AUTO LAUNCH"
   echo "2. AUTO LAUNCH + RE JOIN"
-  echo "3. TIMER"
-  echo "4. ATUR DELAY"
-  echo "5. TUTUP SEMUA ROBLOX"
-  echo "6. CEK PERANGKAT"
-  echo "7. TES STATUS MAP"
-  echo "8. KELUAR"
+  echo "3. AUTO GRID"
+  echo "4. TIMER"
+  echo "5. ATUR DELAY"
+  echo "6. TUTUP SEMUA ROBLOX"
+  echo "7. CEK PERANGKAT"
+  echo "8. TES STATUS MAP"
+  echo "9. KELUAR"
   echo
   read -r -p "Pilih: " PILIH
 
@@ -1091,12 +1342,14 @@ while true; do
       fi
       tunggu_enter
       ;;
-    3) menu_timer ;;
-    4) menu_delay ;;
-    5) tutup_semua ;;
-    6) menu_info ;;
-    7) tes_status ;;
-    8)
+    3) menu_grid ;;
+    4) menu_timer ;;
+    5) menu_delay ;;
+    6) tutup_semua ;;
+    7) menu_info ;;
+    8) tes_status ;;
+    9)
+      lepas_wake
       echo "Sampai jumpa!"
       exit 0
       ;;
