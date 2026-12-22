@@ -546,6 +546,7 @@ rejoin_map() {
 # buyer memilih Roblox mana saja yang akan di-launch (wajib dipilih dulu)
 # hasilnya disimpan di PAKET, jadi launch dan pantau hanya mengurus yang dipilih
 pilih_roblox() {
+  local judul="${1:-PILIH ROBLOX YANG AKAN DI-LAUNCH}"
   local semua=() p i x pil ok
   local -A sudah=()
   cari_roblox
@@ -555,7 +556,7 @@ pilih_roblox() {
   fi
   semua=("${PAKET[@]}")
 
-  echo "PILIH ROBLOX YANG AKAN DI-LAUNCH"
+  echo "$judul"
   echo
   i=0
   for p in "${semua[@]}"; do
@@ -998,6 +999,75 @@ menu_timer() {
   done
 }
 
+# ---------- Refresh & hapus cache ----------
+# ukuran cache satu Roblox dalam KB (cache internal, code_cache, cache eksternal)
+ukuran_cache() {
+  rt "du -sk /data/data/$1/cache /data/data/$1/code_cache /sdcard/Android/data/$1/cache 2>/dev/null" 2>/dev/null \
+    | tr -d '\r' | awk '{ s += $1 } END { print s + 0 }'
+}
+
+# Hapus cache satu Roblox: sama seperti "Hapus cache" di pengaturan Android.
+# TIDAK menyentuh login/akun (files, shared_prefs, databases, app_webview) maupun folder Delta.
+hapus_cache_satu() {
+  local p="$1" n="${1#com.roblox.}" a b
+  case "$p" in com.roblox.*) ;; *) return 1 ;; esac
+  rt "am force-stop $p" >/dev/null 2>&1      # harus ditutup dulu, kalau tidak cache langsung dibuat lagi
+  a=$(ukuran_cache "$p")
+  rt "rm -rf /data/data/$p/cache/* /data/data/$p/code_cache/* /sdcard/Android/data/$p/cache/*" >/dev/null 2>&1
+  b=$(ukuran_cache "$p")
+  echo " $n: cache dibersihkan $(((a - b) / 1024)) MB (sisa $((b / 1024)) MB)"
+}
+
+menu_refresh() {
+  local pil jawab judul p i
+  while true; do
+    header
+    echo "REFRESH & HAPUS CACHE"
+    echo
+    echo "1. Refresh (keluar lalu masuk ke tampilan utama)"
+    echo "2. Hapus cache saja (Roblox ditutup)"
+    echo "3. Hapus cache + buka lagi (tampilan utama)"
+    echo "0. Kembali"
+    echo
+    read -r -p "Pilih: " pil
+    case "$pil" in
+      1|2|3) ;;
+      0) return ;;
+      *) echo "Pilihan tidak ada."; sleep 1; continue ;;
+    esac
+
+    header
+    if [ "$pil" = "1" ]; then judul="PILIH ROBLOX YANG DI-REFRESH"; else judul="PILIH ROBLOX YANG CACHE-NYA DIHAPUS"; fi
+    if ! pilih_roblox "$judul"; then tunggu_enter; continue; fi
+
+    tulis "Roblox yang dipilih akan ditutup dulu. Akun yang sedang di dalam game akan keluar."
+    read -r -p "Lanjut? (y/n): " jawab
+    if [[ ! "$jawab" =~ ^[yY]$ ]]; then echo "Dibatalkan."; tunggu_enter; continue; fi
+
+    echo
+    i=0
+    for p in "${PAKET[@]}"; do
+      i=$((i + 1))
+      case "$pil" in
+        1)
+          restart_cepat "$p"
+          echo " ${p#com.roblox.}: di-refresh (${JEDA_MS} ms)"
+          ;;
+        2) hapus_cache_satu "$p" ;;
+        3)
+          hapus_cache_satu "$p"
+          buka "$p" beranda
+          echo "   dibuka lagi ke tampilan utama"
+          ;;
+      esac
+      if [ $i -lt ${#PAKET[@]} ]; then jeda; fi
+    done
+    echo
+    echo "Selesai."
+    tunggu_enter
+  done
+}
+
 menu_delay() {
   header
   tulis "ATUR DELAY antar Roblox saat dibuka"
@@ -1127,7 +1197,8 @@ while true; do
   echo "6. TUTUP SEMUA ROBLOX"
   echo "7. CEK PERANGKAT"
   echo "8. TES STATUS MAP"
-  echo "9. KELUAR"
+  echo "9. REFRESH & HAPUS CACHE"
+  echo "10. KELUAR"
   echo
   read -r -p "Pilih: " PILIH
 
@@ -1162,7 +1233,8 @@ while true; do
     6) tutup_semua ;;
     7) menu_info ;;
     8) tes_status ;;
-    9)
+    9) menu_refresh ;;
+    10)
       lepas_wake
       echo "Sampai jumpa!"
       exit 0
